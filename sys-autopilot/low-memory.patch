@@ -1,0 +1,289 @@
+diff --git a/source/common/install.c b/source/common/install.c
+index 767aaa4..3a50b5b 100644
+--- a/source/common/install.c
++++ b/source/common/install.c
+@@ -176,9 +176,56 @@ ContainerKind container_detect(const uint8_t *buf, size_t len,
+ 
+ // --- helpers -----------------------------------------------------------------
+ 
++// Feature flag: streamed title installation (the /install write path). It
++// unconditionally held ~1.1 MiB of dedicated static buffers (g_chunk,
++// per-container header/entry tables, cnmt/ticket/cert scratch) plus the
++// ns:am2 ApplicationManagerInterface sub-session and the "es" ticket-import
++// service, for this boot2 sysmodule's entire process lifetime whether or not
++// /install was ever used. On firmware >=21.0.0 (incl. 22.5.0) Atmosphere's
++// total budget for custom/boot2 system-pool sysmodules is only 7 MiB
++// (libmesosphere kern_k_system_control.cpp, GetAppletPoolSize), so this was
++// by far the largest reducible piece of this module's boot-time footprint.
++// /titles (read-only enumeration, titles.c) only needs ncm + plain ns and is
++// unaffected by disabling this. Set to 1 to restore streamed installation.
++#define AUTOPILOT_INSTALL_ENABLED 0
++
+ #define INSTALL_CHUNK 0x100000            // 1 MiB streaming chunk
+ #define MAX_FILES 64                      // NSP/XCI have a handful of entries
+ 
++static bool g_ncm_ok, g_ns_ok, g_es_ok;
++
++bool install_init(void) {
++    g_ncm_ok = R_SUCCEEDED(ncmInitialize());
++    if (!g_ncm_ok) LOGF("install: ncm init failed\n");
++#if AUTOPILOT_INSTALL_ENABLED
++    g_ns_ok  = R_SUCCEEDED(nsext_init());
++    g_es_ok  = R_SUCCEEDED(esext_init());
++    if (!g_ns_ok)  LOGF("install: ns init failed\n");
++    if (!g_es_ok)  LOGF("install: es init failed\n");
++    return g_ncm_ok && g_ns_ok;
++#else
++    // /titles only needs plain ns (nsGetApplicationControlData in titles.c),
++    // not the ApplicationManagerInterface sub-session (record push/delete) or
++    // es (ticket import) that only the write path uses.
++    g_ns_ok = R_SUCCEEDED(nsInitialize());
++    if (!g_ns_ok) LOGF("install: ns init failed\n");
++    g_es_ok = false;
++    return g_ncm_ok; // /install intentionally unavailable in this build
++#endif
++}
++
++void install_exit(void) {
++#if AUTOPILOT_INSTALL_ENABLED
++    if (g_es_ok)  { esext_exit(); g_es_ok = false; }
++    if (g_ns_ok)  { nsext_exit(); g_ns_ok = false; }
++#else
++    if (g_ns_ok)  { nsExit(); g_ns_ok = false; }
++#endif
++    if (g_ncm_ok) { ncmExit();    g_ncm_ok = false; }
++}
++
++#if AUTOPILOT_INSTALL_ENABLED
++
+ // A unified content entry, with the file's ABSOLUTE byte offset within the
+ // stream (so the same install loop works for PFS0 and nested-HFS0 layouts).
+ typedef struct {
+@@ -203,24 +250,6 @@ typedef struct {
+ 
+ static u8 g_chunk[INSTALL_CHUNK];
+ 
+-static bool g_ncm_ok, g_ns_ok, g_es_ok;
+-
+-bool install_init(void) {
+-    g_ncm_ok = R_SUCCEEDED(ncmInitialize());
+-    g_ns_ok  = R_SUCCEEDED(nsext_init());
+-    g_es_ok  = R_SUCCEEDED(esext_init());
+-    if (!g_ncm_ok) LOGF("install: ncm init failed\n");
+-    if (!g_ns_ok)  LOGF("install: ns init failed\n");
+-    if (!g_es_ok)  LOGF("install: es init failed\n");
+-    return g_ncm_ok && g_ns_ok;
+-}
+-
+-void install_exit(void) {
+-    if (g_es_ok)  { esext_exit(); g_es_ok = false; }
+-    if (g_ns_ok)  { nsext_exit(); g_ns_ok = false; }
+-    if (g_ncm_ok) { ncmExit();    g_ncm_ok = false; }
+-}
+-
+ // Convert an NCA filename (32 lowercase hex chars, optionally "<id>.nca" or
+ // "<id>.cnmt.nca") into an NcmContentId. Returns false if not 32 hex chars.
+ static bool content_id_from_name(const char *name, NcmContentId *out) {
+@@ -834,5 +863,20 @@ bool install_stream(InstallReadFn read_fn, void *ctx, uint64_t total_size,
+     return false;
+ }
+ 
++#else // !AUTOPILOT_INSTALL_ENABLED
++
++bool install_stream(InstallReadFn read_fn, void *ctx, uint64_t total_size,
++                    InstallStorage storage, InstallResult *out) {
++    (void)read_fn; (void)ctx; (void)total_size; (void)storage;
++    memset(out, 0, sizeof(*out));
++    out->http_status = 501;
++    snprintf(out->message, sizeof(out->message),
++             "title installation is disabled in this build "
++             "(AUTOPILOT_INSTALL_ENABLED=0 in install.c)");
++    return false;
++}
++
++#endif // AUTOPILOT_INSTALL_ENABLED
++
+ #endif // __SWITCH__
+ 
+diff --git a/source/common/mcp.c b/source/common/mcp.c
+index 46f3247..4abac84 100644
+--- a/source/common/mcp.c
++++ b/source/common/mcp.c
+@@ -735,7 +735,7 @@ static void tool_airplane_mode(HttpRequest *req, const char *id) {
+ }
+ 
+ static void tool_list_titles(HttpRequest *req, const char *id) {
+-    static TitleInfo titles[TITLES_MAX];
++    TitleInfo *titles = titles_scratch_buffer();
+     int count = 0;
+     char err[128] = {0};
+     if (!titles_list(titles, TITLES_MAX, &count, err, sizeof(err))) {
+diff --git a/source/common/routes.c b/source/common/routes.c
+index 49690f4..385322d 100644
+--- a/source/common/routes.c
++++ b/source/common/routes.c
+@@ -1,3 +1,4 @@
++#include <malloc.h>
+ #include "routes.h"
+ #include "apiargs.h"
+ #include "files.h"
+@@ -149,8 +150,17 @@ static void handle_input_stick(HttpRequest *req) {
+ 
+ // --- /status -----------------------------------------------------------------
+ 
++// Heap usage, so the INNER_HEAP_SIZE budget (main.c) can be checked on-device:
++// "arena" is how far the heap has ever been extended (peak), "inuse" what is
++// currently allocated.
++extern char *fake_heap_start, *fake_heap_end;
++#define HEAP_FMT ",\"heap\":{\"size\":%lu,\"peak\":%lu,\"inuse\":%lu}"
++#define HEAP_ARGS(mi) (unsigned long)(fake_heap_end - fake_heap_start), \
++                      (unsigned long)(mi).arena, (unsigned long)(mi).uordblks
++
+ static void handle_status(HttpRequest *req) {
+     u32 ver = hosversionGet();
++    struct mallinfo mi = mallinfo();
+     uint32_t pct = 0;
+     bool charging = false;
+     bool have_batt = settings_get_battery(&pct, &charging);
+@@ -161,20 +171,20 @@ static void handle_status(HttpRequest *req) {
+                        "\"controllerAttached\":%s,"
+                        "\"uptimeSeconds\":%llu,"
+                        "\"batteryPercent\":%u,"
+-                       "\"charging\":%s}",
++                       "\"charging\":%s" HEAP_FMT "}",
+                        HOSVER_MAJOR(ver), HOSVER_MINOR(ver), HOSVER_MICRO(ver),
+                        input_is_attached() ? "true" : "false",
+                        (unsigned long long)routes_uptime_seconds(),
+-                       pct, charging ? "true" : "false");
++                       pct, charging ? "true" : "false", HEAP_ARGS(mi));
+     } else {
+         http_send_json(req->fd, 200,
+                        "{\"version\":\"" APP_VERSION "\","
+                        "\"firmware\":\"%u.%u.%u\","
+                        "\"controllerAttached\":%s,"
+-                       "\"uptimeSeconds\":%llu}",
++                       "\"uptimeSeconds\":%llu" HEAP_FMT "}",
+                        HOSVER_MAJOR(ver), HOSVER_MINOR(ver), HOSVER_MICRO(ver),
+                        input_is_attached() ? "true" : "false",
+-                       (unsigned long long)routes_uptime_seconds());
++                       (unsigned long long)routes_uptime_seconds(), HEAP_ARGS(mi));
+     }
+ }
+ 
+@@ -381,7 +391,7 @@ static const char *storage_label(uint8_t storage_id) {
+ }
+ 
+ static void handle_titles(HttpRequest *req) {
+-    static TitleInfo titles[TITLES_MAX];
++    TitleInfo *titles = titles_scratch_buffer();
+     int count = 0;
+     char err[128] = {0};
+     if (!titles_list(titles, TITLES_MAX, &count, err, sizeof(err))) {
+diff --git a/source/common/titles.c b/source/common/titles.c
+index c7897b1..3cb8f68 100644
+--- a/source/common/titles.c
++++ b/source/common/titles.c
+@@ -1,5 +1,10 @@
+ #include "titles.h"
+ 
++TitleInfo *titles_scratch_buffer(void) {
++    static TitleInfo buf[TITLES_MAX];
++    return buf;
++}
++
+ #ifdef __SWITCH__
+ #include <switch.h>
+ #include <string.h>
+diff --git a/source/common/titles.h b/source/common/titles.h
+index de9651e..ee91d45 100644
+--- a/source/common/titles.h
++++ b/source/common/titles.h
+@@ -9,7 +9,11 @@
+ // Read-only — no NPDM changes beyond the ncm/ns access the installer already
+ // declares.
+ 
+-#define TITLES_MAX 256
++// 256 real installed titles is far more than any handheld realistically has;
++// 128 still comfortably covers real consoles and halves the size of every
++// TITLES_MAX-sized buffer below (this one plus routes.c's JSON body[] and
++// mcp.c's text[]).
++#define TITLES_MAX 128
+ 
+ typedef struct {
+     uint64_t title_id;     // application (base) id
+@@ -24,3 +28,10 @@ typedef struct {
+ // to err. (Host build: a stub that returns an empty list.)
+ bool titles_list(TitleInfo *titles, int max, int *out_count,
+                  char *err, size_t errsz);
++
++// Shared TITLES_MAX-sized scratch buffer for enumeration, used by both the
++// /titles HTTP route (routes.c) and the list_titles MCP tool (mcp.c) instead
++// of each keeping its own static copy. Safe because the server is
++// single-threaded (server.c) and each caller fills+consumes the buffer
++// synchronously within one request/tool-call, never concurrently.
++TitleInfo *titles_scratch_buffer(void);
+diff --git a/source/main.c b/source/main.c
+index 8d237e7..4ef1ebf 100644
+--- a/source/main.c
++++ b/source/main.c
+@@ -13,10 +13,18 @@
+ #include "common/server.h"
+ #include "common/settings.h"
+ 
+-// Inner heap: socket transfer memory + stdio buffers + dir listing JSON +
+-// headroom for the title installer (ncm IPC, mounting the cnmt NCA). The large
+-// fixed buffers (JPEG, I/O, HDLS workmem, install chunk) are static bss.
+-#define INNER_HEAP_SIZE 0x400000
++// Inner heap: socket transfer memory + stdio buffers (config.ini/log.txt) +
++// jsmn JSON tokens + dir-listing JSON + libnx IPC scratch. Was 4 MiB
++// (0x400000); with the title installer's write path disabled (see
++// AUTOPILOT_INSTALL_ENABLED in install.c) that headroom is no longer needed
++// -- every genuinely large buffer in this codebase (JPEG capture, I/O, HDLS
++// workmem, titles/mcp text buffers) is already a separate static bss array,
++// not heap-allocated, so the live heap consumers are all small. Cut to
++// 512 KiB: still generous margin over the identified consumers. This was NOT
++// measured on-device (no mallinfo()/high-water instrumentation available
++// offline) -- if sdmc:/config/sys-autopilot/log.txt ever shows an allocation
++// failure, raise this back up before shrinking further.
++#define INNER_HEAP_SIZE 0x80000
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -52,9 +60,12 @@ static const SocketInitConfig kSocketConfig = {
+     .udp_rx_buf_size     = 0xA500,
+     .sb_efficiency       = 2,
+     // Sessions in concurrent use: the TCP listener, one accepted client, and
+-    // the persistent mDNS/DNS-SD UDP socket. 3 is the minimum; use 4 for a
+-    // little headroom.
+-    .num_bsd_sessions    = 4,
++    // the persistent mDNS/DNS-SD UDP socket. That is exactly 3; the server is
++    // single-threaded (server.c) so there is never a fourth concurrent
++    // blocking bsd call to benefit from extra headroom, and every held
++    // session/handle is boot-time pressure on the shared System resource
++    // limit (see am's 2001-0132 LimitReached crash analysis).
++    .num_bsd_sessions    = 3,
+     .bsd_service_type    = BsdServiceType_User,
+ };
+ 
+diff --git a/sys-autopilot.json b/sys-autopilot.json
+index 56253ca..04d9e4e 100644
+--- a/sys-autopilot.json
++++ b/sys-autopilot.json
+@@ -14,7 +14,7 @@
+ 	"filesystem_access":	{
+ 		"permissions":	"0xffffffffffffffff"
+ 	},
+-	"service_access":	["bsd:u", "caps:sc", "hid:dbg", "set:sys", "fsp-srv", "time:s", "psc:m", "spsm", "spl:", "nifm:u", "nifm:a", "lbl", "audctl", "psm", "ncm", "ns:am2", "es"],
++	"service_access":	["bsd:u", "caps:sc", "hid:dbg", "set:sys", "fsp-srv", "time:s", "psc:m", "spsm", "spl:", "nifm:u", "nifm:a", "lbl", "audctl", "psm", "ncm", "ns:am2"],
+ 	"service_host":	[],
+ 	"kernel_capabilities":	[{
+ 			"type":	"kernel_flags",
+@@ -82,7 +82,7 @@
+ 			"value":	"0x0030"
+ 		}, {
+ 			"type":	"handle_table_size",
+-			"value":	256
++			"value":	128
+ 		}, {
+ 			"type":	"debug_flags",
+ 			"value":	{

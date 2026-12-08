@@ -1,0 +1,31 @@
+# local config and secrets
+.env
+.env.*
+!.env.example
+*.keys
+token
+# content and binaries are never part of this repo
+games/*
+!games/.gitkeep
+videos/*
+!videos/.gitkeep
+*.nsp
+*.nsz
+*.xci
+*.xcz
+*.nro
+*.nso
+*.elf
+*.ovl
+*.ips
+*.mp4
+*.mkv
+*.zip
+# build output
+build/
+*.o
+*.d
+*.nacp
+__pycache__/
+# upstream DBI backend, if you drop it in locally
+dbi/

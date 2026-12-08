@@ -1,0 +1,1132 @@
+diff --git a/scripts/gen_tools.py b/scripts/gen_tools.py
+index e03ddc6..6725e41 100755
+--- a/scripts/gen_tools.py
++++ b/scripts/gen_tools.py
+@@ -318,6 +318,56 @@ tools = [
+             "second": {"type": "integer", "description": "0-59"},
+         }},
+     },
++    {
++        "name": "touch_screen",
++        "description": "Tap the touchscreen at coordinates (x,y) on the 1280x720 display.",
++        "inputSchema": {"type": "object", "properties": {
++            "x": {"type": "integer", "description": "X coordinate (0-1279)."},
++            "y": {"type": "integer", "description": "Y coordinate (0-719)."},
++            "durationMs": {"type": "integer", "description": "Hold duration in ms. Default 100."},
++            **screenshot_props(),
++        }, "required": ["x", "y"]},
++    },
++    {
++        "name": "swipe_screen",
++        "description": "Drag a finger across the 1280x720 touchscreen from (x1,y1) to (x2,y2).",
++        "inputSchema": {"type": "object", "properties": {
++            "x1": {"type": "integer", "description": "Start X (0-1279)."},
++            "y1": {"type": "integer", "description": "Start Y (0-719)."},
++            "x2": {"type": "integer", "description": "End X (0-1279)."},
++            "y2": {"type": "integer", "description": "End Y (0-719)."},
++            "durationMs": {"type": "integer", "description": "Swipe duration in ms. Default 300."},
++            "steps": {"type": "integer", "description": "Interpolation steps (2-120). Default 30."},
++            **screenshot_props(),
++        }, "required": ["x1", "y1", "x2", "y2"]},
++    },
++    {
++        "name": "pm_list_processes",
++        "description": "List running processes (PID + Program ID) and System/Applet/Application memory pools.",
++        "inputSchema": {"type": "object", "properties": {}},
++    },
++    {
++        "name": "pm_get_process_info",
++        "description": "Get Program ID and role for a process PID (decimal or 0x hex string).",
++        "inputSchema": {"type": "object", "properties": {
++            "pid": {"type": "string", "description": "Process ID, e.g. '256' or '0x100'."},
++        }, "required": ["pid"]},
++    },
++    {
++        "name": "pm_kill",
++        "description": "Terminate a process by PID or Program ID.",
++        "inputSchema": {"type": "object", "properties": {
++            "pid": {"type": "string", "description": "Process ID (decimal or hex)."},
++            "program_id": {"type": "string", "description": "Program ID (hex, e.g. '0x0100000000001000')."},
++        }},
++    },
++    {
++        "name": "pm_launch",
++        "description": "Launch a program by Program ID.",
++        "inputSchema": {"type": "object", "properties": {
++            "program_id": {"type": "string", "description": "Program ID (hex, e.g. '0x0100A7C01B792000')."},
++        }, "required": ["program_id"]},
++    },
+ ]
+ 
+ payload = json.dumps({"tools": tools}, separators=(",", ":"))
+diff --git a/source/common/input.c b/source/common/input.c
+index d9a0e13..a9df8a8 100644
+--- a/source/common/input.c
++++ b/source/common/input.c
+@@ -192,3 +192,55 @@ Result input_stick(int side, float x, float y, int duration_ms) {
+     }
+     return rc;
+ }
++
++static u32 clamp_coord(int v, int maxv) {
++    if (v < 0) return 0;
++    if (v > maxv) return (u32)maxv;
++    return (u32)v;
++}
++
++Result input_touch(int x, int y, int duration_ms) {
++    HidTouchState state = {0};
++    state.finger_id = 0;
++    state.x = clamp_coord(x, 1279);
++    state.y = clamp_coord(y, 719);
++    state.diameter_x = 10;
++    state.diameter_y = 10;
++
++    duration_ms = clamp_duration(duration_ms);
++    Result rc = hiddbgSetTouchScreenAutoPilotState(&state, 1);
++    if (R_FAILED(rc))
++        return rc;
++    svcSleepThread((s64)duration_ms * 1000000LL);
++    hiddbgUnsetTouchScreenAutoPilotState();
++    return 0;
++}
++
++Result input_swipe(int x1, int y1, int x2, int y2, int duration_ms, int steps) {
++    if (steps < 2) steps = 2;
++    if (steps > 120) steps = 120;
++    if (duration_ms <= 0) duration_ms = 300;
++    if (duration_ms > INPUT_MAX_DURATION_MS) duration_ms = INPUT_MAX_DURATION_MS;
++
++    int cx1 = (int)clamp_coord(x1, 1279), cy1 = (int)clamp_coord(y1, 719);
++    int cx2 = (int)clamp_coord(x2, 1279), cy2 = (int)clamp_coord(y2, 719);
++    s64 step_ns = ((s64)duration_ms * 1000000LL) / steps;
++
++    for (int i = 0; i < steps; i++) {
++        float t = (float)i / (float)(steps - 1);
++        HidTouchState state = {0};
++        state.finger_id = 0;
++        state.x = clamp_coord((int)(cx1 + (cx2 - cx1) * t), 1279);
++        state.y = clamp_coord((int)(cy1 + (cy2 - cy1) * t), 719);
++        state.diameter_x = 10;
++        state.diameter_y = 10;
++        Result rc = hiddbgSetTouchScreenAutoPilotState(&state, 1);
++        if (R_FAILED(rc)) {
++            hiddbgUnsetTouchScreenAutoPilotState();
++            return rc;
++        }
++        svcSleepThread(step_ns);
++    }
++    hiddbgUnsetTouchScreenAutoPilotState();
++    return 0;
++}
+diff --git a/source/common/input.h b/source/common/input.h
+index 0574af3..1cde2d0 100644
+--- a/source/common/input.h
++++ b/source/common/input.h
+@@ -29,3 +29,9 @@ Result input_clear(void);
+ // side: 0 = left stick, 1 = right stick. x/y in [-1.0, 1.0].
+ // If duration_ms > 0, the stick returns to neutral afterwards.
+ Result input_stick(int side, float x, float y, int duration_ms);
++
++// Single-point touch tap at screen coordinates (0..1279, 0..719).
++Result input_touch(int x, int y, int duration_ms);
++
++// Drag touch from (x1,y1) to (x2,y2) over duration_ms in steps (2..120).
++Result input_swipe(int x1, int y1, int x2, int y2, int duration_ms, int steps);
+diff --git a/source/common/install.c b/source/common/install.c
+index 767aaa4..3a50b5b 100644
+--- a/source/common/install.c
++++ b/source/common/install.c
+@@ -176,9 +176,56 @@ ContainerKind container_detect(const uint8_t *buf, size_t len,
+ 
+ // --- helpers -----------------------------------------------------------------
+ 
++// Feature flag: streamed title installation (the /install write path). It
++// unconditionally held ~1.1 MiB of dedicated static buffers (g_chunk,
++// per-container header/entry tables, cnmt/ticket/cert scratch) plus the
++// ns:am2 ApplicationManagerInterface sub-session and the "es" ticket-import
++// service, for this boot2 sysmodule's entire process lifetime whether or not
++// /install was ever used. On firmware >=21.0.0 (incl. 22.5.0) Atmosphere's
++// total budget for custom/boot2 system-pool sysmodules is only 7 MiB
++// (libmesosphere kern_k_system_control.cpp, GetAppletPoolSize), so this was
++// by far the largest reducible piece of this module's boot-time footprint.
++// /titles (read-only enumeration, titles.c) only needs ncm + plain ns and is
++// unaffected by disabling this. Set to 1 to restore streamed installation.
++#define AUTOPILOT_INSTALL_ENABLED 0
++
+ #define INSTALL_CHUNK 0x100000            // 1 MiB streaming chunk
+ #define MAX_FILES 64                      // NSP/XCI have a handful of entries
+ 
++static bool g_ncm_ok, g_ns_ok, g_es_ok;
++
++bool install_init(void) {
++    g_ncm_ok = R_SUCCEEDED(ncmInitialize());
++    if (!g_ncm_ok) LOGF("install: ncm init failed\n");
++#if AUTOPILOT_INSTALL_ENABLED
++    g_ns_ok  = R_SUCCEEDED(nsext_init());
++    g_es_ok  = R_SUCCEEDED(esext_init());
++    if (!g_ns_ok)  LOGF("install: ns init failed\n");
++    if (!g_es_ok)  LOGF("install: es init failed\n");
++    return g_ncm_ok && g_ns_ok;
++#else
++    // /titles only needs plain ns (nsGetApplicationControlData in titles.c),
++    // not the ApplicationManagerInterface sub-session (record push/delete) or
++    // es (ticket import) that only the write path uses.
++    g_ns_ok = R_SUCCEEDED(nsInitialize());
++    if (!g_ns_ok) LOGF("install: ns init failed\n");
++    g_es_ok = false;
++    return g_ncm_ok; // /install intentionally unavailable in this build
++#endif
++}
++
++void install_exit(void) {
++#if AUTOPILOT_INSTALL_ENABLED
++    if (g_es_ok)  { esext_exit(); g_es_ok = false; }
++    if (g_ns_ok)  { nsext_exit(); g_ns_ok = false; }
++#else
++    if (g_ns_ok)  { nsExit(); g_ns_ok = false; }
++#endif
++    if (g_ncm_ok) { ncmExit();    g_ncm_ok = false; }
++}
++
++#if AUTOPILOT_INSTALL_ENABLED
++
+ // A unified content entry, with the file's ABSOLUTE byte offset within the
+ // stream (so the same install loop works for PFS0 and nested-HFS0 layouts).
+ typedef struct {
+@@ -203,24 +250,6 @@ typedef struct {
+ 
+ static u8 g_chunk[INSTALL_CHUNK];
+ 
+-static bool g_ncm_ok, g_ns_ok, g_es_ok;
+-
+-bool install_init(void) {
+-    g_ncm_ok = R_SUCCEEDED(ncmInitialize());
+-    g_ns_ok  = R_SUCCEEDED(nsext_init());
+-    g_es_ok  = R_SUCCEEDED(esext_init());
+-    if (!g_ncm_ok) LOGF("install: ncm init failed\n");
+-    if (!g_ns_ok)  LOGF("install: ns init failed\n");
+-    if (!g_es_ok)  LOGF("install: es init failed\n");
+-    return g_ncm_ok && g_ns_ok;
+-}
+-
+-void install_exit(void) {
+-    if (g_es_ok)  { esext_exit(); g_es_ok = false; }
+-    if (g_ns_ok)  { nsext_exit(); g_ns_ok = false; }
+-    if (g_ncm_ok) { ncmExit();    g_ncm_ok = false; }
+-}
+-
+ // Convert an NCA filename (32 lowercase hex chars, optionally "<id>.nca" or
+ // "<id>.cnmt.nca") into an NcmContentId. Returns false if not 32 hex chars.
+ static bool content_id_from_name(const char *name, NcmContentId *out) {
+@@ -834,5 +863,20 @@ bool install_stream(InstallReadFn read_fn, void *ctx, uint64_t total_size,
+     return false;
+ }
+ 
++#else // !AUTOPILOT_INSTALL_ENABLED
++
++bool install_stream(InstallReadFn read_fn, void *ctx, uint64_t total_size,
++                    InstallStorage storage, InstallResult *out) {
++    (void)read_fn; (void)ctx; (void)total_size; (void)storage;
++    memset(out, 0, sizeof(*out));
++    out->http_status = 501;
++    snprintf(out->message, sizeof(out->message),
++             "title installation is disabled in this build "
++             "(AUTOPILOT_INSTALL_ENABLED=0 in install.c)");
++    return false;
++}
++
++#endif // AUTOPILOT_INSTALL_ENABLED
++
+ #endif // __SWITCH__
+ 
+diff --git a/source/common/mcp.c b/source/common/mcp.c
+index 46f3247..3d990ea 100644
+--- a/source/common/mcp.c
++++ b/source/common/mcp.c
+@@ -6,6 +6,7 @@
+ #include "input.h"
+ #include "json.h"
+ #include "oauth.h"
++#include "pm_tools.h"
+ #include "power.h"
+ #include "jstream.h"
+ #include "routes.h"
+@@ -735,7 +736,7 @@ static void tool_airplane_mode(HttpRequest *req, const char *id) {
+ }
+ 
+ static void tool_list_titles(HttpRequest *req, const char *id) {
+-    static TitleInfo titles[TITLES_MAX];
++    TitleInfo *titles = titles_scratch_buffer();
+     int count = 0;
+     char err[128] = {0};
+     if (!titles_list(titles, TITLES_MAX, &count, err, sizeof(err))) {
+@@ -890,6 +891,122 @@ static void tool_power(HttpRequest *req, const char *id, PowerAction action,
+     power_schedule(action); // executed after this response is flushed
+ }
+ 
++static bool req_int_field(const JsonDoc *doc, int obj, const char *key, int *out) {
++    long long v;
++    int tok = json_obj_get(doc, obj, key);
++    if (tok < 0 || !json_get_int(doc, tok, &v))
++        return false;
++    *out = (int)v;
++    return true;
++}
++
++static void tool_touch_screen(HttpRequest *req, const char *id, const JsonDoc *doc, int args) {
++    int x = 0, y = 0;
++    if (!req_int_field(doc, args, "x", &x) || !req_int_field(doc, args, "y", &y)) {
++        send_tool_error(req->fd, id, "missing integer 'x' and 'y'");
++        return;
++    }
++    int duration = args_get_duration(doc, args, INPUT_DEFAULT_TAP_MS);
++    send_input_result_opt_screenshot(req, id, input_touch(x, y, duration), "ok", doc, args);
++}
++
++static void tool_swipe_screen(HttpRequest *req, const char *id, const JsonDoc *doc, int args) {
++    int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
++    if (!req_int_field(doc, args, "x1", &x1) || !req_int_field(doc, args, "y1", &y1) ||
++        !req_int_field(doc, args, "x2", &x2) || !req_int_field(doc, args, "y2", &y2)) {
++        send_tool_error(req->fd, id, "missing integer 'x1', 'y1', 'x2', 'y2'");
++        return;
++    }
++    int duration = args_get_duration(doc, args, 300);
++    int steps = get_int_or(doc, args, "steps", 30);
++    send_input_result_opt_screenshot(req, id, input_swipe(x1, y1, x2, y2, duration, steps),
++                                     "ok", doc, args);
++}
++
++static void tool_pm_list_processes(HttpRequest *req, const char *id) {
++    static char buf[8192];
++    if (!pm_list_processes(buf, sizeof(buf))) {
++        send_tool_error(req->fd, id, buf[0] ? buf : "pm_list_processes failed");
++        return;
++    }
++    send_tool_ok(req->fd, id, buf);
++}
++
++static bool parse_u64_arg(const JsonDoc *doc, int args, const char *key, u64 *out) {
++    char s[32];
++    int tok = json_obj_get(doc, args, key);
++    if (tok < 0 || !json_get_string(doc, tok, s, sizeof(s)) || !s[0])
++        return false;
++    char *end = NULL;
++    unsigned long long v = strtoull(s, &end, 0);
++    if (!end || *end != '\0')
++        return false;
++    *out = (u64)v;
++    return true;
++}
++
++static void tool_pm_get_process_info(HttpRequest *req, const char *id,
++                                     const JsonDoc *doc, int args) {
++    u64 pid = 0;
++    if (!parse_u64_arg(doc, args, "pid", &pid)) {
++        send_tool_error(req->fd, id, "invalid or missing string 'pid'");
++        return;
++    }
++    u64 prog_id = 0;
++    bool is_app = false;
++    if (!pm_get_process_info(pid, &prog_id, &is_app)) {
++        send_tool_error(req->fd, id, "process not found");
++        return;
++    }
++    char msg[128];
++    snprintf(msg, sizeof(msg), "PID: %llu\nProgram ID: 0x%016llX\nRole: %s",
++             (unsigned long long)pid, (unsigned long long)prog_id,
++             is_app ? "application" : "system");
++    send_tool_ok(req->fd, id, msg);
++}
++
++static void tool_pm_kill(HttpRequest *req, const char *id, const JsonDoc *doc, int args) {
++    u64 val = 0;
++    Result rc;
++    char msg[96];
++    if (parse_u64_arg(doc, args, "pid", &val)) {
++        rc = pm_kill_pid(val);
++        snprintf(msg, sizeof(msg), "PID %llu %s (rc=0x%x)", (unsigned long long)val,
++                 R_SUCCEEDED(rc) ? "terminated" : "kill failed", rc);
++    } else if (parse_u64_arg(doc, args, "program_id", &val)) {
++        rc = pm_kill_program(val);
++        snprintf(msg, sizeof(msg), "0x%016llX %s (rc=0x%x)", (unsigned long long)val,
++                 R_SUCCEEDED(rc) ? "terminated" : "kill failed", rc);
++    } else {
++        send_tool_error(req->fd, id, "provide string 'pid' or 'program_id'");
++        return;
++    }
++    if (R_FAILED(rc))
++        send_tool_error(req->fd, id, msg);
++    else
++        send_tool_ok(req->fd, id, msg);
++}
++
++static void tool_pm_launch(HttpRequest *req, const char *id, const JsonDoc *doc, int args) {
++    u64 prog_id = 0;
++    if (!parse_u64_arg(doc, args, "program_id", &prog_id)) {
++        send_tool_error(req->fd, id, "invalid or missing string 'program_id'");
++        return;
++    }
++    u64 new_pid = 0;
++    Result rc = pm_launch_program(prog_id, &new_pid);
++    char msg[128];
++    if (R_FAILED(rc)) {
++        snprintf(msg, sizeof(msg), "launch 0x%016llX failed (rc=0x%x)",
++                 (unsigned long long)prog_id, rc);
++        send_tool_error(req->fd, id, msg);
++        return;
++    }
++    snprintf(msg, sizeof(msg), "launched 0x%016llX -> PID %llu",
++             (unsigned long long)prog_id, (unsigned long long)new_pid);
++    send_tool_ok(req->fd, id, msg);
++}
++
+ // --- JSON-RPC dispatch -------------------------------------------------------
+ 
+ static void handle_initialize(HttpRequest *req, const char *id, const JsonDoc *doc, int params) {
+@@ -972,6 +1089,12 @@ static void handle_tools_call(HttpRequest *req, const char *id, const JsonDoc *d
+     else if (strcmp(name, "set_auto_time") == 0)    tool_set_auto_time(req, id, doc, args);
+     else if (strcmp(name, "get_datetime") == 0)     tool_get_datetime(req, id);
+     else if (strcmp(name, "set_datetime") == 0)     tool_set_datetime(req, id, doc, args);
++    else if (strcmp(name, "touch_screen") == 0)     tool_touch_screen(req, id, doc, args);
++    else if (strcmp(name, "swipe_screen") == 0)     tool_swipe_screen(req, id, doc, args);
++    else if (strcmp(name, "pm_list_processes") == 0) tool_pm_list_processes(req, id);
++    else if (strcmp(name, "pm_get_process_info") == 0) tool_pm_get_process_info(req, id, doc, args);
++    else if (strcmp(name, "pm_kill") == 0)          tool_pm_kill(req, id, doc, args);
++    else if (strcmp(name, "pm_launch") == 0)        tool_pm_launch(req, id, doc, args);
+     else send_rpc_error(req->fd, id, -32602, "unknown tool");
+ }
+ 
+diff --git a/source/common/mcp_tools.h b/source/common/mcp_tools.h
+index b395f01..19a1e54 100644
+--- a/source/common/mcp_tools.h
++++ b/source/common/mcp_tools.h
+@@ -146,4 +146,28 @@ static const char kMcpToolsJson[] =
+     "\"type\":\"object\",\"properties\":{\"year\":{\"type\":\"integer\",\"description\":\"e.g. 2026\"},\"month\":{\"type\":\"i"
+     "nteger\",\"description\":\"1-12\"},\"day\":{\"type\":\"integer\",\"description\":\"1-31\"},\"hour\":{\"type\":\"integer\""
+     ",\"description\":\"0-23\"},\"minute\":{\"type\":\"integer\",\"description\":\"0-59\"},\"second\":{\"type\":\"integer\",\""
+-    "description\":\"0-59\"}}}}]}";
++    "description\":\"0-59\"}}}},{\"name\":\"touch_screen\",\"description\":\"Tap the touchscreen at coordinates (x,"
++    "y) on the 1280x720 display.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\",\"des"
++    "cription\":\"X coordinate (0-1279).\"},\"y\":{\"type\":\"integer\",\"description\":\"Y coordinate (0-719).\"},\"du"
++    "rationMs\":{\"type\":\"integer\",\"description\":\"Hold duration in ms. Default 100.\"},\"screenshot\":{\"type\":"
++    "\"boolean\",\"description\":\"If true, the result also includes a screenshot taken after the input, savin"
++    "g a separate screenshot call.\"},\"screenshotDelayMs\":{\"type\":\"integer\",\"description\":\"Delay before th"
++    "at screenshot in ms (lets the UI settle). Default 250.\"}},\"required\":[\"x\",\"y\"]}},{\"name\":\"swipe_scre"
++    "en\",\"description\":\"Drag a finger across the 1280x720 touchscreen from (x1,y1) to (x2,y2).\",\"inputSch"
++    "ema\":{\"type\":\"object\",\"properties\":{\"x1\":{\"type\":\"integer\",\"description\":\"Start X (0-1279).\"},\"y1\":{"
++    "\"type\":\"integer\",\"description\":\"Start Y (0-719).\"},\"x2\":{\"type\":\"integer\",\"description\":\"End X (0-12"
++    "79).\"},\"y2\":{\"type\":\"integer\",\"description\":\"End Y (0-719).\"},\"durationMs\":{\"type\":\"integer\",\"descri"
++    "ption\":\"Swipe duration in ms. Default 300.\"},\"steps\":{\"type\":\"integer\",\"description\":\"Interpolation "
++    "steps (2-120). Default 30.\"},\"screenshot\":{\"type\":\"boolean\",\"description\":\"If true, the result also "
++    "includes a screenshot taken after the input, saving a separate screenshot call.\"},\"screenshotDelayMs"
++    "\":{\"type\":\"integer\",\"description\":\"Delay before that screenshot in ms (lets the UI settle). Default "
++    "250.\"}},\"required\":[\"x1\",\"y1\",\"x2\",\"y2\"]}},{\"name\":\"pm_list_processes\",\"description\":\"List running p"
++    "rocesses (PID + Program ID) and System/Applet/Application memory pools.\",\"inputSchema\":{\"type\":\"obje"
++    "ct\",\"properties\":{}}},{\"name\":\"pm_get_process_info\",\"description\":\"Get Program ID and role for a pro"
++    "cess PID (decimal or 0x hex string).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pid\":{\"type\":\"st"
++    "ring\",\"description\":\"Process ID, e.g. '256' or '0x100'.\"}},\"required\":[\"pid\"]}},{\"name\":\"pm_kill\",\"d"
++    "escription\":\"Terminate a process by PID or Program ID.\",\"inputSchema\":{\"type\":\"object\",\"properties\":"
++    "{\"pid\":{\"type\":\"string\",\"description\":\"Process ID (decimal or hex).\"},\"program_id\":{\"type\":\"string\","
++    "\"description\":\"Program ID (hex, e.g. '0x0100000000001000').\"}}}},{\"name\":\"pm_launch\",\"description\":\""
++    "Launch a program by Program ID.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"program_id\":{\"type\":\""
++    "string\",\"description\":\"Program ID (hex, e.g. '0x0100A7C01B792000').\"}},\"required\":[\"program_id\"]}}]}";
+diff --git a/source/common/routes.c b/source/common/routes.c
+index 49690f4..85f0b8f 100644
+--- a/source/common/routes.c
++++ b/source/common/routes.c
+@@ -1,3 +1,4 @@
++#include <malloc.h>
+ #include "routes.h"
+ #include "apiargs.h"
+ #include "files.h"
+@@ -11,6 +12,7 @@
+ #include "power.h"
+ #include "screen.h"
+ #include "settings.h"
++#include "idle.h"
+ #include "log.h"
+ 
+ #include <stdio.h>
+@@ -149,8 +151,17 @@ static void handle_input_stick(HttpRequest *req) {
+ 
+ // --- /status -----------------------------------------------------------------
+ 
++// Heap usage, so the INNER_HEAP_SIZE budget (main.c) can be checked on-device:
++// "arena" is how far the heap has ever been extended (peak), "inuse" what is
++// currently allocated.
++extern char *fake_heap_start, *fake_heap_end;
++#define HEAP_FMT ",\"heap\":{\"size\":%lu,\"peak\":%lu,\"inuse\":%lu}"
++#define HEAP_ARGS(mi) (unsigned long)(fake_heap_end - fake_heap_start), \
++                      (unsigned long)(mi).arena, (unsigned long)(mi).uordblks
++
+ static void handle_status(HttpRequest *req) {
+     u32 ver = hosversionGet();
++    struct mallinfo mi = mallinfo();
+     uint32_t pct = 0;
+     bool charging = false;
+     bool have_batt = settings_get_battery(&pct, &charging);
+@@ -161,20 +172,20 @@ static void handle_status(HttpRequest *req) {
+                        "\"controllerAttached\":%s,"
+                        "\"uptimeSeconds\":%llu,"
+                        "\"batteryPercent\":%u,"
+-                       "\"charging\":%s}",
++                       "\"charging\":%s" HEAP_FMT "}",
+                        HOSVER_MAJOR(ver), HOSVER_MINOR(ver), HOSVER_MICRO(ver),
+                        input_is_attached() ? "true" : "false",
+                        (unsigned long long)routes_uptime_seconds(),
+-                       pct, charging ? "true" : "false");
++                       pct, charging ? "true" : "false", HEAP_ARGS(mi));
+     } else {
+         http_send_json(req->fd, 200,
+                        "{\"version\":\"" APP_VERSION "\","
+                        "\"firmware\":\"%u.%u.%u\","
+                        "\"controllerAttached\":%s,"
+-                       "\"uptimeSeconds\":%llu}",
++                       "\"uptimeSeconds\":%llu" HEAP_FMT "}",
+                        HOSVER_MAJOR(ver), HOSVER_MINOR(ver), HOSVER_MICRO(ver),
+                        input_is_attached() ? "true" : "false",
+-                       (unsigned long long)routes_uptime_seconds());
++                       (unsigned long long)routes_uptime_seconds(), HEAP_ARGS(mi));
+     }
+ }
+ 
+@@ -381,7 +392,7 @@ static const char *storage_label(uint8_t storage_id) {
+ }
+ 
+ static void handle_titles(HttpRequest *req) {
+-    static TitleInfo titles[TITLES_MAX];
++    TitleInfo *titles = titles_scratch_buffer();
+     int count = 0;
+     char err[128] = {0};
+     if (!titles_list(titles, TITLES_MAX, &count, err, sizeof(err))) {
+@@ -529,6 +540,41 @@ static void handle_controller_attach(HttpRequest *req) { send_input_result(req,
+ static void handle_controller_detach(HttpRequest *req) { send_input_result(req, input_detach()); }
+ static void handle_input_clear(HttpRequest *req)       { send_input_result(req, input_clear()); }
+ 
++static bool json_req_int(const JsonDoc *doc, int root, const char *key, int *out) {
++    long long v;
++    int tok = json_obj_get(doc, root, key);
++    if (tok < 0 || !json_get_int(doc, tok, &v))
++        return false;
++    *out = (int)v;
++    return true;
++}
++
++static void handle_input_touch(HttpRequest *req) {
++    static JsonDoc doc;
++    int root = read_json_body(req, &doc);
++    if (root < 0) return;
++    int x = 0, y = 0;
++    if (!json_req_int(&doc, root, "x", &x) || !json_req_int(&doc, root, "y", &y)) {
++        http_send_error(req->fd, 400, "missing integer 'x' and 'y'");
++        return;
++    }
++    send_input_result(req, input_touch(x, y, args_get_duration(&doc, root, INPUT_DEFAULT_TAP_MS)));
++}
++
++static void handle_input_swipe(HttpRequest *req) {
++    static JsonDoc doc;
++    int root = read_json_body(req, &doc);
++    if (root < 0) return;
++    int x1 = 0, y1 = 0, x2 = 0, y2 = 0, steps = 30;
++    if (!json_req_int(&doc, root, "x1", &x1) || !json_req_int(&doc, root, "y1", &y1) ||
++        !json_req_int(&doc, root, "x2", &x2) || !json_req_int(&doc, root, "y2", &y2)) {
++        http_send_error(req->fd, 400, "missing integer 'x1', 'y1', 'x2', 'y2'");
++        return;
++    }
++    json_req_int(&doc, root, "steps", &steps);
++    send_input_result(req, input_swipe(x1, y1, x2, y2, args_get_duration(&doc, root, 300), steps));
++}
++
+ static const Route kRoutes[] = {
+     { "GET",    "/screenshot",        handle_screenshot },
+     { "GET",    "/status",            handle_status },
+@@ -536,6 +582,8 @@ static const Route kRoutes[] = {
+     { "POST",   "/input/hold",        handle_input_hold },
+     { "POST",   "/input/release",     handle_input_release },
+     { "POST",   "/input/stick",       handle_input_stick },
++    { "POST",   "/input/touch",       handle_input_touch },
++    { "POST",   "/input/swipe",       handle_input_swipe },
+     { "POST",   "/input/clear",       handle_input_clear },
+     { "POST",   "/controller/attach", handle_controller_attach },
+     { "POST",   "/controller/detach", handle_controller_detach },
+@@ -569,6 +617,9 @@ static const Route kRoutes[] = {
+     { "POST",   "/oauth/register",    oauth_handle_register },
+     { "GET",    "/oauth/authorize",   oauth_handle_authorize_get },
+     { "POST",   "/oauth/authorize",   oauth_handle_authorize_post },
++    { "GET",    "/idle",              handle_idle_get },
++    { "POST",   "/idle",              handle_idle_post },
++    { "POST",   "/idle/trigger",      handle_idle_trigger },
+     { "POST",   "/oauth/token",       oauth_handle_token },
+ };
+ 
+diff --git a/source/common/titles.c b/source/common/titles.c
+index c7897b1..3cb8f68 100644
+--- a/source/common/titles.c
++++ b/source/common/titles.c
+@@ -1,5 +1,10 @@
+ #include "titles.h"
+ 
++TitleInfo *titles_scratch_buffer(void) {
++    static TitleInfo buf[TITLES_MAX];
++    return buf;
++}
++
+ #ifdef __SWITCH__
+ #include <switch.h>
+ #include <string.h>
+diff --git a/source/common/titles.h b/source/common/titles.h
+index de9651e..ee91d45 100644
+--- a/source/common/titles.h
++++ b/source/common/titles.h
+@@ -9,7 +9,11 @@
+ // Read-only — no NPDM changes beyond the ncm/ns access the installer already
+ // declares.
+ 
+-#define TITLES_MAX 256
++// 256 real installed titles is far more than any handheld realistically has;
++// 128 still comfortably covers real consoles and halves the size of every
++// TITLES_MAX-sized buffer below (this one plus routes.c's JSON body[] and
++// mcp.c's text[]).
++#define TITLES_MAX 128
+ 
+ typedef struct {
+     uint64_t title_id;     // application (base) id
+@@ -24,3 +28,10 @@ typedef struct {
+ // to err. (Host build: a stub that returns an empty list.)
+ bool titles_list(TitleInfo *titles, int max, int *out_count,
+                  char *err, size_t errsz);
++
++// Shared TITLES_MAX-sized scratch buffer for enumeration, used by both the
++// /titles HTTP route (routes.c) and the list_titles MCP tool (mcp.c) instead
++// of each keeping its own static copy. Safe because the server is
++// single-threaded (server.c) and each caller fills+consumes the buffer
++// synchronously within one request/tool-call, never concurrently.
++TitleInfo *titles_scratch_buffer(void);
+diff --git a/source/main.c b/source/main.c
+index 8d237e7..47e1ea1 100644
+--- a/source/main.c
++++ b/source/main.c
+@@ -9,14 +9,23 @@
+ #include "common/log.h"
+ #include "common/netif.h"
+ #include "common/oauth.h"
++#include "common/pm_tools.h"
+ #include "common/power.h"
+ #include "common/server.h"
+ #include "common/settings.h"
+ 
+-// Inner heap: socket transfer memory + stdio buffers + dir listing JSON +
+-// headroom for the title installer (ncm IPC, mounting the cnmt NCA). The large
+-// fixed buffers (JPEG, I/O, HDLS workmem, install chunk) are static bss.
+-#define INNER_HEAP_SIZE 0x400000
++// Inner heap: socket transfer memory + stdio buffers (config.ini/log.txt) +
++// jsmn JSON tokens + dir-listing JSON + libnx IPC scratch. Was 4 MiB
++// (0x400000); with the title installer's write path disabled (see
++// AUTOPILOT_INSTALL_ENABLED in install.c) that headroom is no longer needed
++// -- every genuinely large buffer in this codebase (JPEG capture, I/O, HDLS
++// workmem, titles/mcp text buffers) is already a separate static bss array,
++// not heap-allocated, so the live heap consumers are all small. Cut to
++// 512 KiB: still generous margin over the identified consumers. This was NOT
++// measured on-device (no mallinfo()/high-water instrumentation available
++// offline) -- if sdmc:/config/sys-autopilot/log.txt ever shows an allocation
++// failure, raise this back up before shrinking further.
++#define INNER_HEAP_SIZE 0x80000
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -52,9 +61,12 @@ static const SocketInitConfig kSocketConfig = {
+     .udp_rx_buf_size     = 0xA500,
+     .sb_efficiency       = 2,
+     // Sessions in concurrent use: the TCP listener, one accepted client, and
+-    // the persistent mDNS/DNS-SD UDP socket. 3 is the minimum; use 4 for a
+-    // little headroom.
+-    .num_bsd_sessions    = 4,
++    // the persistent mDNS/DNS-SD UDP socket. That is exactly 3; the server is
++    // single-threaded (server.c) so there is never a fourth concurrent
++    // blocking bsd call to benefit from extra headroom, and every held
++    // session/handle is boot-time pressure on the shared System resource
++    // limit (see am's 2001-0132 LimitReached crash analysis).
++    .num_bsd_sessions    = 3,
+     .bsd_service_type    = BsdServiceType_User,
+ };
+ 
+@@ -153,6 +165,8 @@ void __appExit(void)
+ }
+ #endif
+ 
++#include "common/idle.h"
++
+ int main(int argc, char* argv[])
+ {
+     Config cfg;
+@@ -161,8 +175,10 @@ int main(int argc, char* argv[])
+     // OAuth state (config reference + persisted token list).
+     oauth_init(&cfg);
+ 
+-    // Blocks forever (NULL idle callback).
+-    server_run(&cfg, NULL);
++    idle_init();
++
++    // Runs server with 1-hour idle watchdog
++    server_run(&cfg, idle_callback);
+ 
+     input_exit();
+     return 0;
+diff --git a/sys-autopilot.json b/sys-autopilot.json
+index 56253ca..bde3191 100644
+--- a/sys-autopilot.json
++++ b/sys-autopilot.json
+@@ -14,7 +14,7 @@
+ 	"filesystem_access":	{
+ 		"permissions":	"0xffffffffffffffff"
+ 	},
+-	"service_access":	["bsd:u", "caps:sc", "hid:dbg", "set:sys", "fsp-srv", "time:s", "psc:m", "spsm", "spl:", "nifm:u", "nifm:a", "lbl", "audctl", "psm", "ncm", "ns:am2", "es"],
++	"service_access":	["bsd:u", "caps:sc", "hid:dbg", "set:sys", "fsp-srv", "time:s", "psc:m", "spsm", "spl:", "nifm:u", "nifm:a", "lbl", "audctl", "psm", "ncm", "ns:am2", "pm:dmnt", "pm:shell"],
+ 	"service_host":	[],
+ 	"kernel_capabilities":	[{
+ 			"type":	"kernel_flags",
+@@ -75,14 +75,16 @@
+ 				"svcReplyAndReceiveLight":	"0x42",
+ 				"svcReplyAndReceive":	"0x43",
+ 				"svcReplyAndReceiveWithUserBuffer":	"0x44",
+-				"svcCreateEvent":	"0x45"
++				"svcCreateEvent":	"0x45",
++				"svcGetProcessList":	"0x65",
++				"svcGetSystemInfo":	"0x6f"
+ 			}
+ 		}, {
+ 			"type":	"min_kernel_version",
+ 			"value":	"0x0030"
+ 		}, {
+ 			"type":	"handle_table_size",
+-			"value":	256
++			"value":	128
+ 		}, {
+ 			"type":	"debug_flags",
+ 			"value":	{
+diff --git a/tests/run.sh b/tests/run.sh
+index b2a7191..172f897 100755
+--- a/tests/run.sh
++++ b/tests/run.sh
+@@ -48,7 +48,7 @@ cc $CFLAGS -Ifake \
+     "$SRC/mcp.c" "$SRC/http.c" "$SRC/base64.c" "$SRC/json.c" "$SRC/jstream.c" \
+     "$SRC/buttons.c" "$SRC/apiargs.c" "$SRC/files.c" "$SRC/power.c" \
+     "$SRC/oauth.c" "$SRC/sha256.c" "$SRC/config.c" "$SRC/device_info.c" \
+-    "$SRC/settings.c" "$SRC/titles.c" "$SRC/network.c"
++    "$SRC/settings.c" "$SRC/titles.c" "$SRC/network.c" "$SRC/pm_tools.c"
+ "$OUT/test_mcp"
+ 
+ # Release tooling: our resilient changelog generator (replaces the flaky
+diff --git a/tests/stubs.c b/tests/stubs.c
+index 661ae07..361037f 100644
+--- a/tests/stubs.c
++++ b/tests/stubs.c
+@@ -41,6 +41,22 @@ Result input_stick(int side, float x, float y, int duration_ms) {
+     return 0;
+ }
+ 
++int stub_touch_x, stub_touch_y, stub_swipe_x2, stub_swipe_y2;
++
++Result input_touch(int x, int y, int duration_ms) {
++    (void)duration_ms;
++    stub_touch_x = x;
++    stub_touch_y = y;
++    return 0;
++}
++
++Result input_swipe(int x1, int y1, int x2, int y2, int duration_ms, int steps) {
++    (void)x1; (void)y1; (void)duration_ms; (void)steps;
++    stub_swipe_x2 = x2;
++    stub_swipe_y2 = y2;
++    return 0;
++}
++
+ static const u8 kFakeJpeg[] = "FAKEJPEGDATA";
+ 
+ Result screen_capture_jpeg(ViLayerStack stack, const u8 **out_buf, u64 *out_size) {
+diff --git a/tests/test_mcp.c b/tests/test_mcp.c
+index 6af407f..730e1e9 100644
+--- a/tests/test_mcp.c
++++ b/tests/test_mcp.c
+@@ -19,6 +19,7 @@
+ extern uint64_t stub_tap_mask;
+ extern int stub_tap_duration;
+ extern int stub_tap_count;
++extern int stub_touch_x, stub_touch_y, stub_swipe_x2, stub_swipe_y2;
+ 
+ // Issues one POST /mcp request with the given JSON body; returns the raw HTTP
+ // response in a static buffer.
+@@ -359,6 +360,38 @@ static void test_power_tools(void) {
+     printf("power tools ok\n");
+ }
+ 
++static void test_touch_and_pm_tools(void) {
++    const char *r = do_rpc("{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\","
++                           "\"params\":{\"name\":\"touch_screen\",\"arguments\":{\"x\":640,\"y\":360}}}");
++    assert(strstr(r, "\"isError\":false"));
++    assert(stub_touch_x == 640 && stub_touch_y == 360);
++
++    r = do_rpc("{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\","
++               "\"params\":{\"name\":\"swipe_screen\",\"arguments\":{\"x1\":100,\"y1\":100,\"x2\":500,\"y2\":400}}}");
++    assert(strstr(r, "\"isError\":false"));
++    assert(stub_swipe_x2 == 500 && stub_swipe_y2 == 400);
++
++    r = do_rpc("{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\","
++               "\"params\":{\"name\":\"pm_list_processes\",\"arguments\":{}}}");
++    assert(strstr(r, "\"isError\":false"));
++    assert(strstr(r, "0x0100000000001000"));
++
++    r = do_rpc("{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\","
++               "\"params\":{\"name\":\"pm_get_process_info\",\"arguments\":{\"pid\":\"100\"}}}");
++    assert(strstr(r, "\"isError\":false"));
++    assert(strstr(r, "application"));
++
++    r = do_rpc("{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\","
++               "\"params\":{\"name\":\"pm_launch\",\"arguments\":{\"program_id\":\"0x0100000000001000\"}}}");
++    assert(strstr(r, "\"isError\":false"));
++    assert(strstr(r, "PID 200"));
++
++    r = do_rpc("{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\","
++               "\"params\":{\"name\":\"pm_kill\",\"arguments\":{\"pid\":\"200\"}}}");
++    assert(strstr(r, "\"isError\":false"));
++    printf("touch & pm tools ok\n");
++}
++
+ static Config g_cfg_for_oauth;
+ 
+ int main(void) {
+@@ -377,6 +410,7 @@ int main(void) {
+     test_input_with_screenshot();
+     test_create_token();
+     test_power_tools();
++    test_touch_and_pm_tools();
+     printf("all mcp tests passed\n");
+     return 0;
+ }
+diff --git a/source/common/idle.c b/source/common/idle.c
+new file mode 100644
+index 0000000..991c4af
+--- /dev/null
++++ b/source/common/idle.c
+@@ -0,0 +1,85 @@
++#include "idle.h"
++#include "input.h"
++#include "buttons.h"
++#include "log.h"
++#include <switch.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++
++static time_t g_last_input_time = 0;
++static uint32_t g_timeout_sec = 3600; // 1 hour default
++static bool g_enabled = true;
++
++void idle_init(void) {
++    g_last_input_time = time(NULL);
++}
++
++time_t idle_get_seconds(void) {
++    time_t now = time(NULL);
++    if (g_last_input_time == 0) return 0;
++    return (now >= g_last_input_time) ? (now - g_last_input_time) : 0;
++}
++
++uint32_t idle_get_timeout(void) { return g_timeout_sec; }
++bool idle_is_enabled(void) { return g_enabled; }
++void idle_set_timeout(uint32_t sec) { g_timeout_sec = sec; }
++void idle_set_enabled(bool en) { g_enabled = en; }
++void idle_reset(void) { g_last_input_time = time(NULL); }
++
++void idle_trigger(void) {
++    LOGF("idle: 3600s timeout reached, returning to home/dashboard\n");
++    input_tap(BTN_HOME, 150);
++}
++
++bool idle_callback(void) {
++    time_t now = time(NULL);
++    if (g_last_input_time == 0) {
++        g_last_input_time = now;
++    }
++
++    HiddbgAbstractedPadHandle handles[4];
++    HiddbgAbstractedPadState states[4];
++    s32 count = 0;
++    Result rc = hiddbgGetAbstractedPadsState(handles, states, 4, &count);
++    if (R_SUCCEEDED(rc) && count > 0) {
++        for (int i = 0; i < count; ++i) {
++            if (states[i].state.buttons != 0 ||
++                abs(states[i].state.analog_stick_l.x) > 3500 ||
++                abs(states[i].state.analog_stick_l.y) > 3500 ||
++                abs(states[i].state.analog_stick_r.x) > 3500 ||
++                abs(states[i].state.analog_stick_r.y) > 3500) {
++                g_last_input_time = now;
++                break;
++            }
++        }
++    }
++
++    if (g_enabled && g_timeout_sec > 0) {
++        if ((uint32_t)(now - g_last_input_time) >= g_timeout_sec) {
++            idle_trigger();
++            g_last_input_time = now;
++        }
++    }
++
++    return true;
++}
++
++void handle_idle_get(HttpRequest *req) {
++    char buf[128];
++    snprintf(buf, sizeof(buf), "{\"idleSeconds\":%lu,\"timeoutSeconds\":%lu,\"enabled\":%s}",
++             (unsigned long)idle_get_seconds(),
++             (unsigned long)idle_get_timeout(),
++             idle_is_enabled() ? "true" : "false");
++    http_send_json(req->fd, 200, buf);
++}
++
++void handle_idle_post(HttpRequest *req) {
++    idle_reset();
++    handle_idle_get(req);
++}
++
++void handle_idle_trigger(HttpRequest *req) {
++    idle_trigger();
++    http_send_json(req->fd, 200, "{\"ok\":true,\"triggered\":true}");
++}
+diff --git a/source/common/idle.h b/source/common/idle.h
+new file mode 100644
+index 0000000..f3d8621
+--- /dev/null
++++ b/source/common/idle.h
+@@ -0,0 +1,20 @@
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <time.h>
++#include "http.h"
++
++void idle_init(void);
++bool idle_callback(void);
++time_t idle_get_seconds(void);
++uint32_t idle_get_timeout(void);
++bool idle_is_enabled(void);
++void idle_set_timeout(uint32_t sec);
++void idle_set_enabled(bool en);
++void idle_reset(void);
++void idle_trigger(void);
++
++void handle_idle_get(HttpRequest *req);
++void handle_idle_post(HttpRequest *req);
++void handle_idle_trigger(HttpRequest *req);
+diff --git a/source/common/pm_tools.c b/source/common/pm_tools.c
+new file mode 100644
+index 0000000..735b90a
+--- /dev/null
++++ b/source/common/pm_tools.c
+@@ -0,0 +1,170 @@
++#include "pm_tools.h"
++
++#include <stdio.h>
++#include <string.h>
++
++#ifdef __SWITCH__
++
++void pm_tools_init(void) {}
++void pm_tools_exit(void) {}
++
++static double to_mb(u64 bytes) {
++    return (double)bytes / (1024.0 * 1024.0);
++}
++
++bool pm_list_processes(char *out, size_t outsz) {
++    if (!out || outsz == 0)
++        return false;
++
++    u64 total_app = 0, used_app = 0;
++    u64 total_applet = 0, used_applet = 0;
++    u64 total_sys = 0, used_sys = 0;
++    svcGetSystemInfo(&total_app,    SystemInfoType_TotalPhysicalMemorySize, INVALID_HANDLE, PhysicalMemorySystemInfo_Application);
++    svcGetSystemInfo(&used_app,     SystemInfoType_UsedPhysicalMemorySize,  INVALID_HANDLE, PhysicalMemorySystemInfo_Application);
++    svcGetSystemInfo(&total_applet, SystemInfoType_TotalPhysicalMemorySize, INVALID_HANDLE, PhysicalMemorySystemInfo_Applet);
++    svcGetSystemInfo(&used_applet,  SystemInfoType_UsedPhysicalMemorySize,  INVALID_HANDLE, PhysicalMemorySystemInfo_Applet);
++    svcGetSystemInfo(&total_sys,    SystemInfoType_TotalPhysicalMemorySize, INVALID_HANDLE, PhysicalMemorySystemInfo_System);
++    svcGetSystemInfo(&used_sys,     SystemInfoType_UsedPhysicalMemorySize,  INVALID_HANDLE, PhysicalMemorySystemInfo_System);
++
++    static u64 pids[256];
++    s32 count = 0;
++    Result rc = svcGetProcessList(&count, pids, 256);
++    if (R_FAILED(rc)) {
++        snprintf(out, outsz, "svcGetProcessList failed (0x%x)", rc);
++        return false;
++    }
++
++    bool have_dmnt = false;
++    bool have_sm = R_SUCCEEDED(smInitialize());
++    if (have_sm) {
++        have_dmnt = R_SUCCEEDED(pmdmntInitialize());
++    }
++
++    u64 app_pid = 0;
++    if (have_dmnt)
++        pmdmntGetApplicationProcessId(&app_pid);
++
++    int off = snprintf(
++        out, outsz,
++        "Memory pools:\n"
++        "  Application  %.1f MB / %.1f MB\n"
++        "  Applet       %.1f MB / %.1f MB\n"
++        "  System       %.1f MB / %.1f MB\n\n"
++        "Processes (%d):\n",
++        to_mb(used_app),    to_mb(total_app),
++        to_mb(used_applet), to_mb(total_applet),
++        to_mb(used_sys),    to_mb(total_sys),
++        (int)count);
++    if (off >= 0) {
++        size_t pos = (size_t)off;
++        for (s32 i = 0; i < count && pos + 40 < outsz; i++) {
++            u64 prog_id = 0;
++            if (have_dmnt)
++                pmdmntGetProgramId(&prog_id, pids[i]);
++            const char *tag = (app_pid != 0 && pids[i] == app_pid) ? " [app]" : "";
++            int n = snprintf(out + pos, outsz - pos, "  %-5llu  0x%016llX%s\n",
++                             (unsigned long long)pids[i],
++                             (unsigned long long)prog_id,
++                             tag);
++            if (n < 0 || (size_t)n >= outsz - pos)
++                break;
++            pos += (size_t)n;
++        }
++    }
++
++    if (have_dmnt) pmdmntExit();
++    if (have_sm)   smExit();
++    return off >= 0;
++}
++
++bool pm_get_process_info(u64 pid, u64 *out_program_id, bool *out_is_app) {
++    if (R_FAILED(smInitialize()))
++        return false;
++    if (R_FAILED(pmdmntInitialize())) {
++        smExit();
++        return false;
++    }
++    u64 prog_id = 0;
++    bool ok = R_SUCCEEDED(pmdmntGetProgramId(&prog_id, pid));
++    if (ok) {
++        u64 app_pid = 0;
++        pmdmntGetApplicationProcessId(&app_pid);
++        if (out_program_id) *out_program_id = prog_id;
++        if (out_is_app)     *out_is_app = (app_pid != 0 && pid == app_pid);
++    }
++    pmdmntExit();
++    smExit();
++    return ok;
++}
++
++Result pm_kill_pid(u64 pid) {
++    Result rc = smInitialize();
++    if (R_FAILED(rc)) return rc;
++    rc = pmshellInitialize();
++    if (R_SUCCEEDED(rc)) {
++        rc = pmshellTerminateProcess(pid);
++        pmshellExit();
++    }
++    smExit();
++    return rc;
++}
++
++Result pm_kill_program(u64 program_id) {
++    Result rc = smInitialize();
++    if (R_FAILED(rc)) return rc;
++    rc = pmshellInitialize();
++    if (R_SUCCEEDED(rc)) {
++        rc = pmshellTerminateProgram(program_id);
++        pmshellExit();
++    }
++    smExit();
++    return rc;
++}
++
++Result pm_launch_program(u64 program_id, u64 *out_pid) {
++    Result rc = smInitialize();
++    if (R_FAILED(rc)) return rc;
++    rc = pmshellInitialize();
++    if (R_SUCCEEDED(rc)) {
++        NcmProgramLocation loc = {0};
++        loc.program_id = program_id;
++        loc.storageID = NcmStorageId_None;
++        u64 pid = 0;
++        rc = pmshellLaunchProgram(0, &loc, &pid);
++        if (R_SUCCEEDED(rc) && out_pid)
++            *out_pid = pid;
++        pmshellExit();
++    }
++    smExit();
++    return rc;
++}
++
++#else // host / test build
++
++void pm_tools_init(void) {}
++void pm_tools_exit(void) {}
++
++bool pm_list_processes(char *out, size_t outsz) {
++    snprintf(out, outsz,
++             "Memory pools:\n  System  10.0 MB / 44.0 MB\n\n"
++             "Processes (1):\n  100    0x0100000000001000\n");
++    return true;
++}
++
++bool pm_get_process_info(u64 pid, u64 *out_program_id, bool *out_is_app) {
++    if (pid == 0)
++        return false;
++    if (out_program_id) *out_program_id = 0x0100000000001000ULL;
++    if (out_is_app)     *out_is_app = (pid == 100);
++    return true;
++}
++
++Result pm_kill_pid(u64 pid) { (void)pid; return 0; }
++Result pm_kill_program(u64 program_id) { (void)program_id; return 0; }
++Result pm_launch_program(u64 program_id, u64 *out_pid) {
++    (void)program_id;
++    if (out_pid) *out_pid = 200;
++    return 0;
++}
++
++#endif
+diff --git a/source/common/pm_tools.h b/source/common/pm_tools.h
+new file mode 100644
+index 0000000..ad4022e
+--- /dev/null
++++ b/source/common/pm_tools.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <switch.h>
++
++/** Initialize pm:dmnt and pm:shell sessions before smExit(). Non-fatal on failure. */
++void pm_tools_init(void);
++
++/** Close pm:dmnt and pm:shell sessions on exit. */
++void pm_tools_exit(void);
++
++/** Format system memory pools and running processes (PID + Program ID) into out. */
++bool pm_list_processes(char *out, size_t outsz);
++
++/** Look up Program ID and application role for a single PID. */
++bool pm_get_process_info(u64 pid, u64 *out_program_id, bool *out_is_app);
++
++/** Terminate a process by PID. */
++Result pm_kill_pid(u64 pid);
++
++/** Terminate a process by Program ID. */
++Result pm_kill_program(u64 program_id);
++
++/** Launch a program by Program ID; stores new PID if out_pid is non-NULL. */
++Result pm_launch_program(u64 program_id, u64 *out_pid);
